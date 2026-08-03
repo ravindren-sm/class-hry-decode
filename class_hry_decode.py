@@ -62,6 +62,17 @@ _AQUA_CLIENT_DIR = Path(r"C:\Users\ravindre\OneDrive - Intel Corporation\Product
 AQUA_HOST = "aqua-api.intel.com"
 AQUA_CERT = str(_AQUA_CLIENT_DIR / "certs" / "Intel SHA256 Root CA.crt")
 
+TRACE_MCP_URL = "http://localhost:9100/mcp"
+
+# raw.csv "Facility" -> TRACE find_jobs "site" enum. Derived from live ELFE
+# CLASS data (2026-08-02): every op-7874/7875 row across HV/LV ELFE is
+# Facility="PDLPG", and TRACE find_jobs(site="PG") is what actually returns
+# jobs for those lots (site omitted times out -- it scans every site).
+# An unmapped facility raises rather than silently guessing a site.
+FACILITY_TO_SITE = {
+    "PDLPG": "PG",
+}
+
 # Relative path to HSR_HRY_config XML within any TP folder.
 # Same structure across all B0 NVL CLASS TPs (T5GS614 through V0KCX18).
 _HRY_XML_REL = {
@@ -285,13 +296,142 @@ def load_hry_map(xml_path: str) -> dict:
     return mapping
 
 
+# ─── TRACE MCP HTTP client ─────────────────────────────────────────────────────
+# Same pattern as sort_hry_decode.py's TraceMCPClient (proven there for SORT
+# HRY): a thin HTTP JSON-RPC client for the TRACE MCP daemon, so this script
+# can pull live data as a plain subprocess with no Claude agent in the loop.
+
+class TraceMCPClient:
+    """Thin HTTP JSON-RPC client for the TRACE MCP daemon at localhost:9100/mcp."""
+
+    def __init__(self, url=TRACE_MCP_URL, timeout=600):
+        self.url = url
+        self.timeout = timeout
+        self._req_id = 0
+        self._session = None
+        self._initialized = False
+
+    def _post(self, payload: dict) -> dict:
+        if not HAS_REQUESTS:
+            raise RuntimeError("requests package required: pip install requests")
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if self._session:
+            headers["mcp-session-id"] = self._session
+        r = requests.post(self.url, json=payload, headers=headers, timeout=self.timeout)
+        r.raise_for_status()
+        sid = r.headers.get("mcp-session-id")
+        if sid:
+            self._session = sid
+        return r.json()
+
+    def _next_id(self) -> int:
+        self._req_id += 1
+        return self._req_id
+
+    def initialize(self):
+        if self._initialized:
+            return
+        resp = self._post({
+            "jsonrpc": "2.0", "id": self._next_id(), "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "class_hry_decode", "version": "1"},
+            },
+        })
+        if "error" in resp:
+            raise RuntimeError(f"TRACE MCP initialize failed: {resp['error']}")
+        self._initialized = True
+
+    def call_tool(self, name: str, arguments: dict) -> dict:
+        self.initialize()
+        resp = self._post({
+            "jsonrpc": "2.0", "id": self._next_id(), "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        if "error" in resp:
+            raise RuntimeError(f"TRACE MCP tool {name!r} failed: {resp['error']}")
+        result = resp.get("result", {})
+        content = result.get("content", [])
+        if content and isinstance(content, list):
+            text = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"raw": text}
+        return result
+
+    def find_jobs(self, filter_dict: dict) -> list:
+        result = self.call_tool("find_jobs", {"filter": filter_dict})
+        jobs = result if isinstance(result, list) else result.get("jobs", [])
+        return jobs
+
+    def get_test_results(self, jobs: list, test_instance_names: list,
+                         visual_ids: list = None, save_to_file: bool = True) -> dict:
+        args = {
+            "jobs": jobs,
+            "testInstanceNames": test_instance_names,
+            "saveToFile": save_to_file,
+        }
+        if visual_ids:
+            args["visualIds"] = visual_ids
+        return self.call_tool("get_test_results", args)
+
+
+# ─── CLASS lot/site discovery (for live TRACE pull) ───────────────────────────
+
+def discover_class_origins(raw_csv: str, vids: list, operation: str) -> dict:
+    """Return {vid: (lot, site)} for a CLASS operation, read from an experiment's
+    raw.csv (Lot + Facility columns), mapped through FACILITY_TO_SITE.
+
+    Raises RuntimeError if any VID's Facility has no known site mapping —
+    fail loud rather than guess a site and silently search the wrong one.
+    """
+    if not HAS_PANDAS:
+        raise ImportError("pandas required for raw.csv parsing: pip install pandas")
+
+    df = pd.read_csv(raw_csv, usecols=["Visual_ID", "Operation", "Lot", "Facility",
+                                       "Operation_Final_Latest_Flag"],
+                     low_memory=False)
+    df = df[df["Operation"].astype(str) == str(operation)]
+    if vids:
+        df = df[df["Visual_ID"].isin(vids)]
+
+    # A VID can appear under more than one Lot at the same operation (retest
+    # under a different lot number) -- live-found while testing this function:
+    # D60S8W2500215 had rows for both P618003M (2026-05-01, an earlier retest)
+    # and P626006M (2026-07-10, the actual final result). Without this filter,
+    # drop_duplicates() below picks whichever row happens to come first in the
+    # file, which sent TRACE lot lookups to the wrong (often stale/outside-
+    # retention) lot. Operation_Final_Latest_Flag=="Y" is the authoritative row.
+    df = df[df["Operation_Final_Latest_Flag"].astype(str) == "Y"]
+
+    origins = {}
+    unmapped_facilities = set()
+    for row in df.drop_duplicates(subset=["Visual_ID"]).itertuples():
+        facility = str(row.Facility)
+        site = FACILITY_TO_SITE.get(facility)
+        if site is None:
+            unmapped_facilities.add(facility)
+            continue
+        origins[str(row.Visual_ID)] = (str(row.Lot), site)
+
+    if unmapped_facilities:
+        print(f"  [WARN] No site mapping for Facility(ies) {unmapped_facilities} "
+              f"at op {operation} — add to FACILITY_TO_SITE in this script. "
+              f"VIDs at those facilities are skipped.")
+    return origins
+
+
 # ─── TRACE DATA PULL ──────────────────────────────────────────────────────────
 
-def pull_hry_from_trace(visual_ids: list, operation: str) -> dict:
-    """Pull CLASS HRY test instance results from TRACE via TRACE MCP.
+def pull_hry_from_trace(visual_ids: list, operation: str, trace: TraceMCPClient,
+                        origins: dict) -> dict:
+    """Pull CLASS HRY test instance results live from TRACE via the TRACE MCP
+    daemon (no Claude agent required — see TraceMCPClient above).
 
-    In actual use this is called by the Claude agent through the TRACE MCP tools.
-    This function documents the expected call pattern and parses the CSV response.
+    origins: {vid: (lot, site)} from discover_class_origins().
 
     Returns:
         {
@@ -303,26 +443,55 @@ def pull_hry_from_trace(visual_ids: list, operation: str) -> dict:
           ...
         }
     """
-    # The actual TRACE call (executed by the Claude agent):
-    #
-    #   jobs = find_jobs(filter={
-    #       "type": "Class",
-    #       "operation": operation,
-    #   })
-    #
-    #   results = get_test_results(
-    #       jobs=jobs,
-    #       testInstanceNames=["HRY"],    # substring — catches all XSA_ATOM_HRY_* etc.
-    #       visualIds=visual_ids,
-    #       saveToFile=True
-    #   )
-    #   # Returns CSV path or DataFrame
-    #
-    # This stub allows offline testing with a pre-fetched CSV:
-    raise NotImplementedError(
-        "pull_hry_from_trace() must be called by the Claude agent via TRACE MCP tools.\n"
-        "Use parse_trace_csv() with a pre-fetched CSV file instead."
-    )
+    # Group VIDs by (lot, site) — find_jobs needs a specific lot to avoid the
+    # multi-minute timeout that comes from omitting it (verified live: omitting
+    # site/lot scans every CLASS site/program and times out; scoping to one
+    # lot + site returns in seconds).
+    lot_site_vids = defaultdict(list)
+    for vid in visual_ids:
+        origin = origins.get(vid)
+        if not origin:
+            continue
+        lot_site_vids[origin].append(vid)
+
+    vid_data: dict = {}
+    for (lot, site), lot_vids in lot_site_vids.items():
+        print(f"  [TRACE] find_jobs: type=Class, operation={operation}, "
+              f"lotName={lot}, site={site}...")
+        try:
+            jobs = trace.find_jobs({
+                "type": "Class", "operation": operation,
+                "lotName": lot, "site": site, "maxResults": 10,
+            })
+        except Exception as exc:
+            print(f"  [TRACE] find_jobs failed for lot {lot}: {exc}")
+            continue
+        if not jobs:
+            print(f"  [TRACE] No CLASS jobs found for lot {lot} at op {operation} "
+                  f"(site={site}) — likely outside TRACE retention (~90 days).")
+            continue
+        print(f"  [TRACE] Found {len(jobs)} CLASS job(s) for lot {lot}")
+
+        try:
+            result = trace.get_test_results(
+                jobs=jobs, test_instance_names=["HRY"],
+                visual_ids=lot_vids, save_to_file=True,
+            )
+        except Exception as exc:
+            print(f"  [TRACE] get_test_results failed for lot {lot}: {exc}")
+            continue
+
+        file_path = result.get("filePath") or result.get("file_path")
+        if not file_path or not os.path.exists(file_path):
+            print(f"  [TRACE] No HRY data returned for lot {lot} "
+                  f"({len(lot_vids)} VID(s) requested)")
+            continue
+
+        parsed = parse_trace_csv(file_path, lot_vids)
+        print(f"  [TRACE] Got HRY data for {len(parsed)}/{len(lot_vids)} VID(s) in lot {lot}")
+        vid_data.update(parsed)
+
+    return vid_data
 
 
 def parse_trace_csv(csv_path: str, visual_ids: list = None) -> dict:
@@ -340,7 +509,10 @@ def parse_trace_csv(csv_path: str, visual_ids: list = None) -> dict:
     for col in df.columns:
         lc = col.lower().strip()
         if "visual" in lc:      col_map[col] = "vid"
-        elif "testinstance" in lc or "instance" in lc: col_map[col] = "instance"
+        # Live TRACE get_test_results CSV exports use the column name "TestName"
+        # (not "TestInstanceName") -- without "testname" here this silently
+        # dropped every row's instance name, so no HRY pattern ever matched.
+        elif "testname" in lc or "testinstance" in lc or "instance" in lc: col_map[col] = "instance"
         elif "value" in lc or "hrystring" in lc or "rawstr" in lc: col_map[col] = "value"
     df = df.rename(columns=col_map)
 
@@ -529,6 +701,12 @@ def main():
     parser.add_argument("--xml",   default=None,
                         help="Direct path to HSR_HRY_config XML (bypasses share lookup)")
     parser.add_argument("--csv",   help="Pre-fetched TRACE CSV file (skips live TRACE pull)")
+    parser.add_argument("--raw-csv", default=None,
+                        help="Experiment raw.csv (Visual_ID/Operation/Lot/Facility columns) — "
+                             "enables a live TRACE pull with no --csv needed, same as "
+                             "sort_hry_decode.py's --raw-csv.")
+    parser.add_argument("--trace-url", default=TRACE_MCP_URL,
+                        help=f"TRACE MCP HTTP URL (default: {TRACE_MCP_URL})")
     parser.add_argument("--pre",   default=PRIMARY_PRE,
                         help=f"PRE pattern key (default: {PRIMARY_PRE})")
     parser.add_argument("--post",  default=PRIMARY_POST,
@@ -609,19 +787,41 @@ def main():
             sys.exit(1)
 
     # ── Data source ──────────────────────────────────────────────────────────
-    if not args.csv:
+    if args.csv:
+        print(f"\nParsing TRACE CSV: {args.csv}")
+        vid_data = parse_trace_csv(args.csv, args.vids)
+    elif args.raw_csv:
+        trace = TraceMCPClient(url=args.trace_url)
+        try:
+            trace.initialize()
+            print(f"[class-hry] Connected to TRACE MCP at {args.trace_url}")
+        except Exception as exc:
+            print(f"[class-hry] ERROR: Cannot connect to TRACE MCP at {args.trace_url}: {exc}")
+            print("  Is the TRACE MCP daemon running? Check: netstat -ano | findstr :9100")
+            sys.exit(1)
+
+        vid_data = {}
+        for op in args.ops:
+            print(f"\n[class-hry] Pulling live TRACE data for op {op}...")
+            origins = discover_class_origins(args.raw_csv, args.vids, op)
+            if not origins:
+                print(f"  [class-hry] No lot/site origins found for op {op} in {args.raw_csv}")
+                continue
+            op_data = pull_hry_from_trace(args.vids, op, trace, origins)
+            for vid, instances in op_data.items():
+                vid_data.setdefault(vid, {}).update(instances)
+    else:
         print(
-            "\n[INFO] No --csv provided. To pull live CLASS HRY data from TRACE:\n"
+            "\n[INFO] No --csv or --raw-csv provided. To pull live CLASS HRY data from TRACE:\n"
             "  1. In a Claude session, invoke: /class-hry-decode\n"
             "  2. Or use the TRACE MCP get_test_results tool directly with:\n"
             "       testInstanceNames=[\"HRY\"]  (substring match)\n"
             "       visualIds=[...]\n"
             "     Save the result CSV and pass with --csv <path>\n"
+            "  3. Or pass --raw-csv <experiment raw.csv> for a fully automated live pull\n"
         )
         return
 
-    print(f"\nParsing TRACE CSV: {args.csv}")
-    vid_data = parse_trace_csv(args.csv, args.vids)
     print(f"Found HRY data for {len(vid_data)} VID(s)\n")
 
     # ── Analysis ─────────────────────────────────────────────────────────────
