@@ -23,6 +23,11 @@ Outputs:
     - CSV: class_hry_results.csv in current directory
 
 Dependencies: xml, requests, argparse; pandas optional (for CSV)
+
+Known consumers (check before making a breaking change to CLI args, output
+schema, or the TraceMCPClient interface):
+  - nvl-elfe-dashboard: elfe_pipeline.py::run_hry_class_pull() shells out to
+    this script for the ELFE dashboard's "HRY (Class)" independent pull.
 """
 
 import argparse
