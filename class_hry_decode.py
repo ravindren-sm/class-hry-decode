@@ -22,16 +22,15 @@ Outputs:
     - Console table: per-VID per-op per-subblock PRE/POST/delta
     - CSV: class_hry_results.csv in current directory
 
-Dependencies: xml, requests, argparse; pandas optional (for CSV)
+Dependencies: xml, argparse, trace-mcp-client (see requirements.txt); pandas optional (for CSV)
 
-Known consumers (check before making a breaking change to CLI args, output
-schema, or the TraceMCPClient interface):
+Known consumers (check before making a breaking change to CLI args or output
+schema):
   - nvl-elfe-dashboard: elfe_pipeline.py::run_hry_class_pull() shells out to
     this script for the ELFE dashboard's "HRY (Class)" independent pull.
 """
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -46,16 +45,12 @@ except ImportError:
     pass
 
 try:
-    import requests
-    HAS_REQUESTS = True
-except ImportError:
-    HAS_REQUESTS = False
-
-try:
     import pandas as pd
     HAS_PANDAS = True
 except ImportError:
     HAS_PANDAS = False
+
+from trace_mcp_client import TraceMCPClient, parse_trace_csv as _parse_trace_csv_generic, DEFAULT_TRACE_MCP_URL
 
 # ─── CONFIGURATION ────────────────────────────────────────────────────────────
 
@@ -66,8 +61,6 @@ _AQUA_CLIENT_DIR = Path(r"C:\Users\ravindre\OneDrive - Intel Corporation\Product
 
 AQUA_HOST = "aqua-api.intel.com"
 AQUA_CERT = str(_AQUA_CLIENT_DIR / "certs" / "Intel SHA256 Root CA.crt")
-
-TRACE_MCP_URL = "http://localhost:9100/mcp"
 
 # raw.csv "Facility" -> TRACE find_jobs "site" enum. Derived from live ELFE
 # CLASS data (2026-08-02): every op-7874/7875 row across HV/LV ELFE is
@@ -301,89 +294,6 @@ def load_hry_map(xml_path: str) -> dict:
     return mapping
 
 
-# ─── TRACE MCP HTTP client ─────────────────────────────────────────────────────
-# Same pattern as sort_hry_decode.py's TraceMCPClient (proven there for SORT
-# HRY): a thin HTTP JSON-RPC client for the TRACE MCP daemon, so this script
-# can pull live data as a plain subprocess with no Claude agent in the loop.
-
-class TraceMCPClient:
-    """Thin HTTP JSON-RPC client for the TRACE MCP daemon at localhost:9100/mcp."""
-
-    def __init__(self, url=TRACE_MCP_URL, timeout=600):
-        self.url = url
-        self.timeout = timeout
-        self._req_id = 0
-        self._session = None
-        self._initialized = False
-
-    def _post(self, payload: dict) -> dict:
-        if not HAS_REQUESTS:
-            raise RuntimeError("requests package required: pip install requests")
-        headers = {"Content-Type": "application/json",
-                   "Accept": "application/json, text/event-stream"}
-        if self._session:
-            headers["mcp-session-id"] = self._session
-        r = requests.post(self.url, json=payload, headers=headers, timeout=self.timeout)
-        r.raise_for_status()
-        sid = r.headers.get("mcp-session-id")
-        if sid:
-            self._session = sid
-        return r.json()
-
-    def _next_id(self) -> int:
-        self._req_id += 1
-        return self._req_id
-
-    def initialize(self):
-        if self._initialized:
-            return
-        resp = self._post({
-            "jsonrpc": "2.0", "id": self._next_id(), "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "class_hry_decode", "version": "1"},
-            },
-        })
-        if "error" in resp:
-            raise RuntimeError(f"TRACE MCP initialize failed: {resp['error']}")
-        self._initialized = True
-
-    def call_tool(self, name: str, arguments: dict) -> dict:
-        self.initialize()
-        resp = self._post({
-            "jsonrpc": "2.0", "id": self._next_id(), "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
-        })
-        if "error" in resp:
-            raise RuntimeError(f"TRACE MCP tool {name!r} failed: {resp['error']}")
-        result = resp.get("result", {})
-        content = result.get("content", [])
-        if content and isinstance(content, list):
-            text = "\n".join(c.get("text", "") for c in content if c.get("type") == "text")
-            try:
-                return json.loads(text)
-            except json.JSONDecodeError:
-                return {"raw": text}
-        return result
-
-    def find_jobs(self, filter_dict: dict) -> list:
-        result = self.call_tool("find_jobs", {"filter": filter_dict})
-        jobs = result if isinstance(result, list) else result.get("jobs", [])
-        return jobs
-
-    def get_test_results(self, jobs: list, test_instance_names: list,
-                         visual_ids: list = None, save_to_file: bool = True) -> dict:
-        args = {
-            "jobs": jobs,
-            "testInstanceNames": test_instance_names,
-            "saveToFile": save_to_file,
-        }
-        if visual_ids:
-            args["visualIds"] = visual_ids
-        return self.call_tool("get_test_results", args)
-
-
 # ─── CLASS lot/site discovery (for live TRACE pull) ───────────────────────────
 
 def discover_class_origins(raw_csv: str, vids: list, operation: str) -> dict:
@@ -500,43 +410,23 @@ def pull_hry_from_trace(visual_ids: list, operation: str, trace: TraceMCPClient,
 
 
 def parse_trace_csv(csv_path: str, visual_ids: list = None) -> dict:
-    """Parse a TRACE get_test_results CSV into {vid: {pattern_key: hry_string}} dict.
+    """Parse a TRACE get_test_results CSV into {vid: {pattern_key: hry_string}}.
 
-    The CSV is expected to have columns: VisualId, TestInstanceName, Value (HRY string).
+    Delegates the generic CSV-to-{vid: {instance_name: value}} parsing to the
+    shared trace_mcp_client package; the HRY_INSTANCE_PATTERNS matching below
+    is CLASS-HRY-specific and stays local rather than living in that shared,
+    domain-agnostic package.
     """
-    if not HAS_PANDAS:
-        raise ImportError("pandas required for CSV parsing: pip install pandas")
-
-    df = pd.read_csv(csv_path)
-
-    # Normalize column names
-    col_map = {}
-    for col in df.columns:
-        lc = col.lower().strip()
-        if "visual" in lc:      col_map[col] = "vid"
-        # Live TRACE get_test_results CSV exports use the column name "TestName"
-        # (not "TestInstanceName") -- without "testname" here this silently
-        # dropped every row's instance name, so no HRY pattern ever matched.
-        elif "testname" in lc or "testinstance" in lc or "instance" in lc: col_map[col] = "instance"
-        elif "value" in lc or "hrystring" in lc or "rawstr" in lc: col_map[col] = "value"
-    df = df.rename(columns=col_map)
-
-    if visual_ids:
-        df = df[df["vid"].isin(visual_ids)]
-
+    raw = _parse_trace_csv_generic(csv_path, visual_ids)
     result = defaultdict(dict)
-    for _, row in df.iterrows():
-        vid       = str(row.get("vid", ""))
-        instance  = str(row.get("instance", ""))
-        hry_str   = str(row.get("value", ""))
-        if not hry_str or hry_str in ("nan", "None", ""):
-            continue
-        # Match to our pattern keys
-        for key, pattern in HRY_INSTANCE_PATTERNS.items():
-            if pattern in instance:
-                result[vid][key] = hry_str
-                break
-
+    for vid, instances in raw.items():
+        for instance, hry_str in instances.items():
+            if not hry_str or hry_str in ("nan", "None", ""):
+                continue
+            for key, pattern in HRY_INSTANCE_PATTERNS.items():
+                if pattern in instance:
+                    result[vid][key] = hry_str
+                    break
     return dict(result)
 
 
@@ -710,8 +600,8 @@ def main():
                         help="Experiment raw.csv (Visual_ID/Operation/Lot/Facility columns) — "
                              "enables a live TRACE pull with no --csv needed, same as "
                              "sort_hry_decode.py's --raw-csv.")
-    parser.add_argument("--trace-url", default=TRACE_MCP_URL,
-                        help=f"TRACE MCP HTTP URL (default: {TRACE_MCP_URL})")
+    parser.add_argument("--trace-url", default=DEFAULT_TRACE_MCP_URL,
+                        help=f"TRACE MCP HTTP URL (default: {DEFAULT_TRACE_MCP_URL})")
     parser.add_argument("--pre",   default=PRIMARY_PRE,
                         help=f"PRE pattern key (default: {PRIMARY_PRE})")
     parser.add_argument("--post",  default=PRIMARY_POST,
@@ -796,7 +686,7 @@ def main():
         print(f"\nParsing TRACE CSV: {args.csv}")
         vid_data = parse_trace_csv(args.csv, args.vids)
     elif args.raw_csv:
-        trace = TraceMCPClient(url=args.trace_url)
+        trace = TraceMCPClient(client_name="class_hry_decode", url=args.trace_url)
         try:
             trace.initialize()
             print(f"[class-hry] Connected to TRACE MCP at {args.trace_url}")
